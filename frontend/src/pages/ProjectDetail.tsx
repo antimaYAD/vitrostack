@@ -10,11 +10,12 @@ import { cn, inr, num, pct, specLabel, useApi, useDebounced } from "../lib/utils
 import { Badge, Button, Card, CardHeader, EmptyState, ErrorState, Field, Input, Modal, Select, Skeleton, StatusBadge, UtilBar } from "../components/ui";
 import { BomTable, CuttingSheet, Metric, StatusStepper, useTagColors } from "../components/viz";
 import PanelEditor, { panelErrors } from "../components/PanelEditor";
+import SlidingDesignsTab from "../components/SlidingDesigns";
 import { CityInput, GlassSelect, HeightInput } from "../components/ProjectForm";
 import { useApp } from "../components/Layout";
 import { useAuth } from "../lib/auth";
 
-type Tab = "overview" | "panels" | "structural" | "cutting" | "quote";
+type Tab = "overview" | "panels" | "structural" | "designs" | "cutting" | "quote";
 
 export default function ProjectDetail() {
   const { id } = useParams();
@@ -45,7 +46,9 @@ export default function ProjectDetail() {
       setBusy(null);
     }
   };
-  const validate = () => run("validate", () => api.post<Project>(`/projects/${id}/validate`), "IS 875 validation complete", "structural");
+  // Sliding-window projects land on their window designs once the IS 875 check has run.
+  const afterCheck: Tab = /slid/i.test(p?.glazing_system ?? "") ? "designs" : "structural";
+  const validate = () => run("validate", () => api.post<Project>(`/projects/${id}/validate`), "IS 875 validation complete", afterCheck);
   const applyRec = () => run("apply", () => api.post<Project>(`/projects/${id}/apply-recommendation`), "Switched to the recommended glass and re-validated", "structural");
   const optimize = (check_offcuts = true) => run("optimize", () => api.post<Project>(`/projects/${id}/optimize`, { check_offcuts }), "Cutting plan optimized", "cutting");
 
@@ -65,7 +68,7 @@ export default function ProjectDetail() {
 
   const TABS: { value: Tab; label: string }[] = [
     { value: "overview", label: "Overview" }, { value: "panels", label: `Panels (${p.panel_types})` },
-    { value: "structural", label: "Structural" }, { value: "cutting", label: "Cutting" },
+    { value: "structural", label: "Structural" }, { value: "designs", label: "Designs" }, { value: "cutting", label: "Cutting" },
     ...(readOnly ? [] : [{ value: "quote" as Tab, label: "Quote" }]),
   ];
 
@@ -123,6 +126,7 @@ export default function ProjectDetail() {
           {tab === "structural" && <StructuralTab p={p} busy={busy} onValidate={validate} onApply={applyRec} onOptimize={() => optimize(true)} />}
           {tab === "cutting" && <CuttingTab p={p} busy={busy} onOptimize={optimize} onValidate={validate} onSaved={reload} onQuote={() => setQuoteOpen(true)} />}
         </fieldset>
+        {tab === "designs" && <SlidingDesignsTab p={p} readOnly={readOnly} onValidate={validate} validating={busy === "validate"} />}
         {tab === "quote" && !readOnly && <QuoteTab p={p} onQuote={() => setQuoteOpen(true)} onGo={setTab} />}
       </div>
 

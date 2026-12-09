@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import {
-  AlertTriangle, Braces, Columns2, Copy, Download, Equal, FolderOpen, FolderPlus, Grid3x3, Hand, LayoutTemplate, MousePointer2, Redo2,
+  AlertTriangle, ArrowLeft, Braces, Columns2, Copy, Download, Equal, FolderOpen, FolderPlus, Grid3x3, Hand, LayoutPanelLeft, LayoutTemplate, MousePointer2, Redo2,
   Ruler, Rows2, Save, ShieldAlert, ShieldCheck, Trash2, Undo2, Upload, Wind, X,
 } from "lucide-react";
 import { api, type Panel, type Project, type ProjectSummary } from "../lib/api";
@@ -14,8 +14,8 @@ import type { Design as WindowDesign } from "../lib/windowDesign";
 import WindowDesignCanvas, { type ScreenRect, type Selection, type Tool } from "../components/WindowDesignCanvas";
 import {
   type Facade, type FacadeBom, type GlassSpec, type Infill, type JointResult, type Operation, type PaneResult, type WindValidation,
-  GLASS_SPECS, INFILLS, OPERATIONS, fromWindowDesign, infillLabel, legacyBlocker, SEALANTS, TEMPLATES, TRACKS, blankFacade, equalizeBays, fromContract, glassShort, hydrateFacade, isSliding,
-  layout, letter, moveJoint, moveTransom, opLabel, paneKey, removeJoint, removeTransom, resize, setBayWidth, setJoint, setPaneHeight,
+  type ProjectWindow, GLASS_SPECS, INFILLS, OPERATIONS, fromProjectWindow, fromWindowDesign, infillLabel, legacyBlocker, SEALANTS, TEMPLATES, TRACKS, blankFacade, equalizeBays, fromContract, glassShort, hydrateFacade, isSliding,
+  layout, letter, moveJoint, setShutters, slidingShutters, moveTransom, opLabel, paneKey, removeJoint, removeTransom, resize, setBayWidth, setJoint, setPaneHeight,
   splitBay, splitPane, toContract, toggleJoint, updatePane,
 } from "../lib/facade";
 
@@ -56,7 +56,7 @@ export default function FacadeStudio() {
   const [showGrid, setShowGrid] = useState(true);
   const [showDims, setShowDims] = useState(true);
   const [selection, setSelection] = useState<Selection>(null);
-  const [modal, setModal] = useState<null | "templates" | "library" | "import" | "project">(null);
+  const [modal, setModal] = useState<null | "templates" | "library" | "import" | "project" | "windows">(null);
   const nav = useNavigate();
   const [saving, setSaving] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -117,10 +117,44 @@ export default function FacadeStudio() {
     setParams(params, { replace: true });
   }, [params, setParams]);
 
+  // Open a project's window type: its saved design if there is one, else built from the Designs tab's layout.
+  const openProjectWindow = useCallback(async (pid: string, tag: string) => {
+    try {
+      const [proj, saved] = await Promise.all([
+        api.get<Project>(`/projects/${pid}`),
+        api.get<FacadeRecord[]>(`/designs?kind=facade&project_id=${encodeURIComponent(pid)}`),
+      ]);
+      const rec = saved.find((r) => r.data?.window_tag === tag);
+      if (rec) {
+        const d = hydrateFacade(rec.data);
+        setHist((h) => ({ past: [...h.past, h.present], present: d, future: [] }));
+        setSavedId(rec.id);
+        setSavedJson(JSON.stringify(d));
+      } else {
+        const designs = proj.wind ? await api.get<{ windows: ProjectWindow[] }>(`/projects/${pid}/designs`).catch(() => null) : null;
+        const w = designs?.windows.find((x) => x.tag === tag) ?? proj.panels.find((x) => x.tag === tag);
+        if (!w) throw new Error(`Window ${tag} is not in ${proj.name}`);
+        setHist((h) => ({ past: [...h.past, h.present], present: fromProjectWindow(w, proj), future: [] }));
+        setSavedId(null);
+        setSavedJson(null);
+      }
+      setSelection(null);
+      setModal(null);
+    } catch (e) { toast.error((e as Error).message); }
+  }, []);
+  useEffect(() => {
+    const pid = params.get("project"), tag = params.get("window");
+    if (!pid || !tag) return;
+    openProjectWindow(pid, tag);
+    params.delete("project");
+    params.delete("window");
+    setParams(params, { replace: true });
+  }, [params, setParams, openProjectWindow]);
+
   // ?project=<id> (from a project's schedule): link the elevation so its site drives the wind pressure.
   useEffect(() => {
     const pid = params.get("project");
-    if (!pid) return;
+    if (!pid || params.get("window")) return;
     replace((d) => ({ ...d, project_id: pid }));
     params.delete("project");
     setParams(params, { replace: true });
@@ -168,15 +202,27 @@ export default function FacadeStudio() {
     setSaving(true);
     try {
       const summary = { elevation_id: f.elevation_id, width_mm: f.width_mm, height_mm: f.height_mm, bays: f.bays.length,
-        panes: f.bays.reduce((a, b) => a + b.panes.length, 0), pass: check?.pass ?? null };
+        panes: f.bays.reduce((a, b) => a + b.panes.length, 0), pass: check?.pass ?? null,
+        // Per-pane results so a project's Designs tab can show this design without re-running the engine.
+        glass: (check?.panes ?? []).map((p) => ({ bay_index: p.bay_index, pane_index: p.pane_index, mark: p.mark, infill: p.infill,
+          operation: f.bays[p.bay_index - 1]?.panes[p.pane_index - 1]?.operation ?? "fixed",
+          glass_width_mm: p.glass_width_mm, glass_height_mm: p.glass_height_mm, weight_kg: p.weight_kg, utilisation: p.utilisation, pass: p.pass })) };
       const body = { name: f.name.trim() || f.elevation_id, data: f, summary, project_id: f.project_id ?? null };
       const r = savedId ? await api.put<FacadeRecord>(`/designs/${savedId}`, body) : await api.post<FacadeRecord>("/designs", body);
       setSavedId(r.id);
       setSavedJson(json);
-      toast.success("Elevation saved to library");
+      if (f.window_tag && f.project_id) {
+        // Plain 2/3/4-shutter layouts also set the window's shutter count in the project.
+        const n = slidingShutters(f), panel = project?.panels.find((x) => x.tag === f.window_tag);
+        if (n && n >= 2 && n <= 4 && panel?.id && panel.shutters !== n) {
+          await api.patch(`/projects/${f.project_id}/panels/${panel.id}/shutters`, { shutters: n }).catch(() => null);
+        }
+        const back = `/projects/${f.project_id}?tab=designs`;
+        toast.success(`Saved as the design of ${f.window_tag}`, { action: { label: "Back to project", onClick: () => nav(back) } });
+      } else toast.success("Elevation saved to library");
     } catch (e) { toast.error((e as Error).message); }
     finally { setSaving(false); }
-  }, [f, check, savedId, json]);
+  }, [f, check, savedId, json, nav, project]);
 
   const exportDxf = async () => {
     setExporting(true);
@@ -196,7 +242,7 @@ export default function FacadeStudio() {
   };
 
   const newFrom = (d: Facade) => {
-    commit(d);
+    commit(d.window_tag ? d : { ...d, window_tag: null });
     setSavedId(null);
     setSavedJson(null);
     setSelection(null);
@@ -259,14 +305,20 @@ export default function FacadeStudio() {
     <div>
       <PageHeader eyebrow="Designer" title={<span className="flex items-center gap-2">{f.name || "Untitled elevation"}{dirty && savedId && <Badge tone="amber">Unsaved</Badge>}</span>}
         subtitle={<>Draw a window or structural-glazing elevation to scale. Glass sizes, IS 875 checks and quantities update as you draw.
-          {project && <> Linked to <Link to={`/projects/${project.id}?tab=panels`} className="link">{project.name}</Link>.</>}</>}
+          {project && (f.window_tag
+            ? <> Design of window <b className="font-medium">{f.window_tag}</b> in <Link to={`/projects/${project.id}?tab=designs`} className="link">{project.name}</Link>.</>
+            : <> Linked to <Link to={`/projects/${project.id}?tab=panels`} className="link">{project.name}</Link>.</>)}</>}
         actions={<>
           <Button variant="secondary" icon={<LayoutTemplate className="h-4 w-4" />} onClick={() => setModal("templates")}>New</Button>
+          {project && f.window_tag && <Link to={`/projects/${project.id}?tab=designs`}><Button variant="ghost" icon={<ArrowLeft className="h-4 w-4" />}>Back to {project.name}</Button></Link>}
+          <Button variant="secondary" icon={<LayoutPanelLeft className="h-4 w-4" />} onClick={() => setModal("windows")}>Project windows</Button>
           <Button variant="secondary" icon={<FolderOpen className="h-4 w-4" />} onClick={() => setModal("library")}>Library</Button>
           <Button variant="secondary" icon={<Download className="h-4 w-4" />} loading={exporting} onClick={exportDxf}>DXF</Button>
           <Button variant="secondary" icon={<FolderPlus className="h-4 w-4" />} onClick={() => setModal("project")}>Add to project</Button>
           <Button icon={<Save className="h-4 w-4" />} loading={saving} onClick={save}>{savedId ? "Save" : "Save to library"}</Button>
         </>} />
+
+      {f.project_id && f.window_tag && <div className="mb-4"><ProjectWindowsStrip pid={f.project_id} current={f.window_tag} refresh={savedId && savedJson} onOpen={openProjectWindow} /></div>}
 
       <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_320px]">
         <div className="min-w-0 space-y-4">
@@ -365,6 +417,7 @@ export default function FacadeStudio() {
           setModal(null);
           nav(`/projects/${pid}?tab=panels`);
         }} />
+      <ProjectWindowsModal open={modal === "windows"} onClose={() => setModal(null)} initialProject={f.project_id ?? null} onOpen={openProjectWindow} />
       <ImportModal open={modal === "import"} onClose={() => setModal(null)} base={f} onImport={(d) => { commit(d); setSelection(null); setModal(null); toast.success("Imported parametric JSON"); }} />
     </div>
   );
@@ -510,6 +563,7 @@ function Inspector({ f, selection, results, joints, commit, onClose, onRemove }:
 
 function SettingsCard({ f, commit }: { f: Facade; commit: (n: Facade | null | ((d: Facade) => Facade | null)) => void }) {
   const set = (patch: Partial<Facade>) => commit((d) => ({ ...d, ...patch }));
+  const shutters = slidingShutters(f);
   return (
     <Card className="p-4">
       <p className="mb-3 text-sm font-semibold">Elevation</p>
@@ -521,6 +575,16 @@ function SettingsCard({ f, commit }: { f: Facade; commit: (n: Facade | null | ((
           <Field label="Floor" htmlFor="fs-floor" className="col-span-2"><TextInput id="fs-floor" value={f.floor_level} maxLength={40} placeholder="e.g. 3 or Ground" onCommit={(v) => set({ floor_level: v.trim() })} /></Field>
           <Field label="Overall width"><NumInput value={f.width_mm} min={300} max={30000} onCommit={(v) => { const n = resize(f, v, f.height_mm); if (!n) toast.error("Too narrow for the current bays"); commit(n); }} /></Field>
           <Field label="Overall height"><NumInput value={f.height_mm} min={300} max={12000} onCommit={(v) => { const n = resize(f, f.width_mm, v); if (!n) toast.error("Too short for the current panes"); commit(n); }} /></Field>
+        </div>
+        <div>
+          <p className="mb-1.5 flex items-center justify-between text-xs font-medium text-slate-600 dark:text-slate-300">Sliding shutters
+            {shutters === null && <span className="font-normal text-slate-400">custom layout</span>}</p>
+          <Segmented size="sm" value={shutters ? String(shutters) : ""} onChange={(v) => {
+            const n = setShutters(f, Number(v));
+            if (!n) return toast.error(`Too narrow for ${v} shutters (each needs 200 mm)`);
+            commit(n);
+            if (shutters === null) toast.info(`Rebuilt as ${v} equal sliding shutters`, { description: "Ctrl+Z brings back the previous layout." });
+          }} options={["2", "3", "4"].map((k) => ({ value: k, label: `${k} shutters` }))} />
         </div>
       </div>
       <p className="mb-3 mt-5 text-sm font-semibold">Profiles &amp; joints</p>
@@ -826,6 +890,105 @@ function LibraryModal({ open, onClose, onOpen, onConvert, onDeleted, currentId }
           </ul>
         </div>
       )}
+    </Modal>
+  );
+}
+
+// ---------------------------------------------------------------- project windows
+
+/** A project's windows, with the newest saved designer elevation for each window tag. */
+function useProjectWindows(pid: string | null, refresh: unknown = null) {
+  const { data: project, loading } = useApi<Project>(pid ? `/projects/${pid}` : null, [pid]);
+  const { data: designs } = useApi<{ windows: ProjectWindow[] }>(pid && project?.wind ? `/projects/${pid}/designs` : null, [pid, project?.wind, refresh]);
+  const { data: saved } = useApi<FacadeRecord[]>(pid ? `/designs?kind=facade&project_id=${encodeURIComponent(pid)}` : null, [pid, refresh]);
+  const byTag = useMemo(() => {
+    const m = new Map<string, FacadeRecord>();
+    for (const r of saved ?? []) if (r.data?.window_tag && !m.has(r.data.window_tag)) m.set(r.data.window_tag, r); // newest first
+    return m;
+  }, [saved]);
+  const windows: ProjectWindow[] = designs?.windows ?? project?.panels ?? [];
+  return { project, loading, windows, byTag };
+}
+
+/** Every window of the linked project side by side; the one being edited is highlighted. */
+function ProjectWindowsStrip({ pid, current, refresh, onOpen }: { pid: string; current: string; refresh: unknown; onOpen: (pid: string, tag: string) => Promise<void> }) {
+  const dark = useIsDark();
+  const { project, windows, byTag } = useProjectWindows(pid, refresh);
+  const [opening, setOpening] = useState<string | null>(null);
+  if (!project || windows.length === 0) return null;
+  const go = async (tag: string) => {
+    if (tag === current || opening) return;
+    setOpening(tag);
+    try { await onOpen(pid, tag); } finally { setOpening(null); }
+  };
+  const custom = windows.filter((w) => byTag.has(w.tag)).length;
+  return (
+    <Card className="overflow-hidden">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-4 py-2.5 dark:border-slate-800">
+        <p className="text-sm font-medium">Windows in <Link to={`/projects/${pid}?tab=designs`} className="link">{project.name}</Link>
+          <span className="ml-2 text-xs font-normal text-slate-500">{windows.length} types · {num(windows.reduce((a, w) => a + w.quantity, 0))} windows · {custom} custom</span></p>
+        <p className="text-xs text-slate-500">Click a window to edit it. Unsaved changes stay in undo (Ctrl+Z).</p>
+      </div>
+      <div className="flex gap-3 overflow-x-auto p-3">
+        {windows.map((w) => {
+          const rec = byTag.get(w.tag);
+          const preview = rec ? hydrateFacade(rec.data) : fromProjectWindow(w, project);
+          const pass = rec ? (rec.summary as { pass?: boolean | null } | null)?.pass : w.pass;
+          const active = w.tag === current;
+          return (
+            <button key={w.tag} onClick={() => go(w.tag)} aria-current={active || undefined}
+              className={cn("w-44 shrink-0 rounded-xl border p-2 text-left transition", active ? "border-brand-600 ring-2 ring-brand-600/30" : "border-slate-200 hover:border-brand-600 dark:border-slate-700")}>
+              <div className="rounded-lg bg-slate-50 p-1 dark:bg-slate-800/60"><Thumb f={preview} dark={dark} /></div>
+              <p className="mt-1.5 flex items-center gap-1.5 text-sm font-medium">{w.tag}
+                {rec ? <Badge tone="brand">Custom</Badge> : w.shutters ? <Badge>{w.shutters} sh.</Badge> : null}
+                {pass === false && <Badge tone="rose">Check</Badge>}
+                {opening === w.tag && <Spinner />}
+                {active && <span className="ml-auto text-[10px] font-normal text-brand-600">Editing</span>}</p>
+              <p className="truncate text-[11px] text-slate-500">{w.width_mm} × {w.height_mm} · Nos {w.quantity}</p>
+            </button>
+          );
+        })}
+      </div>
+    </Card>
+  );
+}
+
+function ProjectWindowsModal({ open, onClose, initialProject, onOpen }: { open: boolean; onClose: () => void; initialProject: string | null; onOpen: (pid: string, tag: string) => Promise<void> }) {
+  const dark = useIsDark();
+  const { data: projects } = useApi<ProjectSummary[]>(open ? "/projects" : null, [open]);
+  const [pid, setPid] = useState("");
+  const [opening, setOpening] = useState<string | null>(null);
+  useEffect(() => { if (open) setPid(initialProject ?? ""); }, [open, initialProject]);
+  const { project, loading, windows, byTag } = useProjectWindows(open && pid ? pid : null, open);
+  const open1 = async (tag: string) => { setOpening(tag); try { await onOpen(pid, tag); } finally { setOpening(null); } };
+  return (
+    <Modal open={open} onClose={onClose} size="xl" title="Project windows" description="Open a window from a project's schedule to edit its design here. Saving keeps it linked to that window.">
+      <Field label="Project" htmlFor="pw-p">
+        <Select id="pw-p" value={pid} onChange={(e) => setPid(e.target.value)}>
+          <option value="" disabled>Choose a project…</option>
+          {projects?.map((p) => <option key={p.id} value={p.id}>{p.name} · {p.city}</option>)}
+        </Select>
+      </Field>
+      {pid && (loading && !project ? <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3">{[0, 1, 2].map((i) => <Skeleton key={i} className="h-44" />)}</div>
+        : windows.length === 0 ? <div className="mt-4"><EmptyState icon={<LayoutPanelLeft className="h-6 w-6" />} title="No windows yet" body="Add windows on the project's Panels tab first." /></div>
+        : (
+          <>
+            {project && !project.wind && <p className="mt-3 flex gap-2 rounded-xl bg-amber-50 p-2.5 text-xs text-amber-800 dark:bg-amber-950/40 dark:text-amber-300"><AlertTriangle className="h-4 w-4 shrink-0" />The IS 875 check hasn't run on this project, so windows open as 2-shutter sliders at a default wind pressure.</p>}
+            <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3">
+              {windows.map((w) => {
+                const rec = byTag.get(w.tag);
+                const preview = rec ? hydrateFacade(rec.data) : project ? fromProjectWindow(w, project) : null;
+                return (
+                  <button key={w.tag} disabled={!!opening} onClick={() => open1(w.tag)} className="rounded-2xl border border-slate-200 p-3 text-left transition hover:border-brand-600 disabled:opacity-60 dark:border-slate-700">
+                    <div className="rounded-xl bg-slate-50 p-2 dark:bg-slate-800/60">{preview && <Thumb f={preview} dark={dark} />}</div>
+                    <p className="mt-2 flex items-center gap-2 text-sm font-medium">{w.tag}{rec ? <Badge tone="brand">Custom design</Badge> : w.shutters ? <Badge>{w.shutters} shutters</Badge> : null}{opening === w.tag && <Spinner />}</p>
+                    <p className="truncate text-xs text-slate-500">{w.width_mm} × {w.height_mm} mm · Nos {w.quantity}{rec ? ` · saved ${timeAgo(rec.updated_at)}` : ""}</p>
+                  </button>
+                );
+              })}
+            </div>
+          </>
+        ))}
     </Modal>
   );
 }

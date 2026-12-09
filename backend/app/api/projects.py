@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from .. import auth, pricing, services
 from ..db import Project, User, WindowDesign, get_db
-from ..engines import costing
+from ..engines import costing, sliding
 from .deps import editor, org_id, protected_router
 
 router = protected_router()
@@ -34,6 +34,11 @@ class PanelIn(BaseModel):
     floor_level: str | None = None
     notes: str | None = None
     needs_review: bool = False
+    shutters: int | None = Field(default=None, ge=2, le=4)
+
+
+class ShuttersIn(BaseModel):
+    shutters: int | None = Field(default=None, ge=2, le=4)  # None = back to the suggested count
 
 
 class ProjectIn(BaseModel):
@@ -120,6 +125,25 @@ def validate_project(pid: str, db: Session = Depends(get_db), org: str = Depends
     p = services.get_project(db, pid, org)
     services.run_wind_check(db, p)
     return services.serialize_project(p)
+
+
+@router.get("/projects/{pid}/designs")
+def project_designs(pid: str, db: Session = Depends(get_db), org: str = Depends(org_id)):
+    """Sliding-window design per window type: shutters, glass sizes and a wind check on each shutter's glass."""
+    return sliding.design_project(services.get_project(db, pid, org))
+
+
+@router.patch("/projects/{pid}/panels/{panel_id}/shutters", dependencies=[editor])
+def set_shutters(pid: str, panel_id: int, body: ShuttersIn, db: Session = Depends(get_db),
+                 org: str = Depends(org_id)):
+    """Choose 2, 3 or 4 shutters for one window type. Design-only: the IS 875 check and cutting plan stay."""
+    p = services.get_project(db, pid, org)
+    panel = next((x for x in p.panels if x.id == panel_id), None)
+    if not panel:
+        raise HTTPException(404, f"Window {panel_id} not found in this project")
+    panel.shutters = body.shutters
+    db.commit()
+    return sliding.design_project(p)
 
 
 @router.post("/projects/{pid}/apply-recommendation", dependencies=[editor])

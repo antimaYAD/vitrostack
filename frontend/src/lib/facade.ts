@@ -191,6 +191,8 @@ export interface Facade {
   floor_level: string;
   /** Project this elevation was last added to. */
   project_id?: string | null;
+  /** Window type (schedule tag, e.g. SW1) in `project_id` this elevation is the design of. */
+  window_tag?: string | null;
   bays: Bay[];
 }
 
@@ -242,6 +244,42 @@ export const TEMPLATES: { name: string; description: string; make: () => Facade 
     },
   },
 ];
+
+// ---------------------------------------------------------------- from a project window
+
+/** What the project's Designs tab knows about one window type. */
+export interface ProjectWindow {
+  tag: string; width_mm: number; height_mm: number; quantity: number; floor_level?: string | null;
+  shutters?: number | null; tracks?: number; items?: { slide: -1 | 0 | 1 }[]; pass?: boolean;
+}
+
+/** Project glass key -> the designer's glass (the designer has no 10/12 mm laminated, so those map to the nearest). */
+export function designerGlass(projectSpec: string | null | undefined): GlassSpec {
+  if (!projectSpec) return "12mm_toughened";
+  if (GLASS_SPECS.some((g) => g.value === projectSpec)) return projectSpec as GlassSpec;
+  if (projectSpec.includes("laminated")) return "13.52mm_laminated_toughened";
+  if (projectSpec.includes("dgu")) return "24mm_dgu";
+  return projectSpec.startsWith("10") ? "10mm_toughened" : "12mm_toughened";
+}
+
+/** Build an elevation of a project's sliding window: one bay per shutter, sliding the way the Designs tab shows. */
+export function fromProjectWindow(w: ProjectWindow, project: { id: string; name: string; glass_spec: string; wind?: { design_pressure_kpa: number } | null }): Facade {
+  const n = Math.max(1, w.shutters ?? 2);
+  const base = Math.floor(w.width_mm / n);
+  const widths = Array.from({ length: n }, (_, i) => (i === n - 1 ? w.width_mm - base * (n - 1) : base));
+  const glass = designerGlass(project.glass_spec);
+  const track: TrackSystem = (w.tracks ?? (n === 3 ? 3 : 2)) >= 3 ? "3_track_heavy_duty" : "2_track_recessed";
+  return {
+    ...blankFacade(),
+    name: `${project.name} · ${w.tag}`, elevation_id: w.tag, width_mm: w.width_mm, height_mm: w.height_mm,
+    wind_pressure_kpa: project.wind?.design_pressure_kpa ?? 1.85, quantity: w.quantity, floor_level: w.floor_level ?? "",
+    project_id: project.id, window_tag: w.tag,
+    bays: widths.map((width, i) => ({
+      id: uid(), width_mm: width, joint: "aluminum_mullion" as JointType, backing: "none" as Backing,
+      panes: [newPane(w.height_mm, { operation: (w.items?.[i]?.slide ?? (i < n / 2 ? 1 : -1)) === 1 ? "sliding_right" : "sliding_left", glass_spec: glass, track_system: track })],
+    })),
+  };
+}
 
 // ---------------------------------------------------------------- layout
 
@@ -389,6 +427,34 @@ export function resize(f: Facade, W: number, H: number): Facade | null {
   });
   if (bays.some((b) => b.panes.some((p) => p.height_mm < MIN_PANE))) return null;
   return { ...f, width_mm: W, height_mm: H, bays };
+}
+
+/** Shutter count when the elevation is plain equal-height sliders (one sliding pane per bay), else null. */
+export function slidingShutters(f: Facade): number | null {
+  return f.bays.length > 1 && f.bays.every((b) => b.panes.length === 1 && isSliding(b.panes[0].operation)) ? f.bays.length : null;
+}
+
+/** Sliding direction of shutter i of n: outer shutters slide inward; a 4-shutter centre pair slides outward. */
+const SLIDE_PATTERN: Record<number, Operation[]> = {
+  2: ["sliding_right", "sliding_left"],
+  3: ["sliding_right", "sliding_left", "sliding_left"],
+  4: ["sliding_right", "sliding_left", "sliding_right", "sliding_left"],
+};
+
+/** Rebuild the elevation as `n` equal sliding shutters, keeping its size, glass and (for 2/4) track. Null if too narrow. */
+export function setShutters(f: Facade, n: number): Facade | null {
+  if (f.width_mm / n < MIN_BAY) return null;
+  const first = f.bays[0]?.panes[0];
+  const glass = first?.glass_spec ?? "12mm_toughened";
+  const track: TrackSystem = n === 3 ? "3_track_heavy_duty" : n === 4 ? "2_track_recessed" : first?.track_system ?? "2_track_recessed";
+  const ws = distribute(Array.from({ length: n }, () => 1), f.width_mm);
+  return {
+    ...f,
+    bays: ws.map((w, i) => ({
+      id: uid(), width_mm: w, joint: "aluminum_mullion" as JointType, backing: "none" as Backing,
+      panes: [newPane(f.height_mm, { operation: (SLIDE_PATTERN[n] ?? [])[i] ?? "sliding_left", glass_spec: glass, track_system: track })],
+    })),
+  };
 }
 
 export function equalizeBays(f: Facade): Facade {

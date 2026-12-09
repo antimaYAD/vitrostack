@@ -13,11 +13,13 @@
     pricing      admin: price list and history                      (admin)
     designs      saved window designs and facade elevations
     canvas       facade studio: wind-load validation, BOM, DXF export
+    public       landing page: quick wind/glass spec, request for quote  (public)
+    leads        requests for quote from the landing page
 """
 from __future__ import annotations
 
-from . import (agent, alerts, auth, canvas, designs, engineering, inventory, platform, pricing, projects, system, users,
-               whatsapp)
+from . import (agent, alerts, auth, canvas, designs, engineering, inventory, leads, platform, pricing, projects, public,
+               system, users, whatsapp)
 
 # Registered in the same order as the original single-file layout.
 routers = [
@@ -26,6 +28,7 @@ routers = [
     platform.router,
     system.public,
     whatsapp.public,
+    public.public,
     system.router,
     projects.router,
     engineering.router,
@@ -36,4 +39,5 @@ routers = [
     pricing.router,
     designs.router,
     canvas.router,
+    leads.router,
 ]

@@ -23,7 +23,7 @@ class NotFound(Exception):
 def serialize_project(p: Project, full: bool = True) -> dict:
     panels = [{"id": x.id, "tag": x.tag, "width_mm": x.width_mm, "height_mm": x.height_mm,
                "quantity": x.quantity, "floor_level": x.floor_level, "notes": x.notes,
-               "needs_review": x.needs_review} for x in p.panels]
+               "needs_review": x.needs_review, "shutters": x.shutters} for x in p.panels]
     area = sum(x["width_mm"] * x["height_mm"] * x["quantity"] for x in panels) / 1e6
     d = {
         "id": p.id, "name": p.name, "client": p.client, "city": p.city,
@@ -62,6 +62,10 @@ def _invalidate(p: Project, from_stage: str):
     p.status = "draft" if from_stage == "wind" else ("validated" if from_stage == "cutting" else p.status)
 
 
+def _shutters(x: dict) -> int | None:
+    return x.get("shutters") if x.get("shutters") in (2, 3, 4) else None
+
+
 def create_project(db: Session, data: dict, org: str = DEFAULT_ORG) -> Project:
     wind.basic_wind_speed(data["city"])  # validate city early
     parse_glass_spec(data.get("glass_spec") or "12mm_toughened")
@@ -76,7 +80,7 @@ def create_project(db: Session, data: dict, org: str = DEFAULT_ORG) -> Project:
                               width_mm=int(x["width_mm"]), height_mm=int(x["height_mm"]),
                               quantity=int(x.get("quantity") or 1), floor_level=x.get("floor_level"),
                               notes=x.get("notes") or x.get("glazing_notes"),
-                              needs_review=bool(x.get("needs_review"))))
+                              needs_review=bool(x.get("needs_review")), shutters=_shutters(x)))
     db.add(p)
     db.commit()
     db.refresh(p)
@@ -102,7 +106,7 @@ def update_project(db: Session, p: Project, data: dict) -> Project:
             p.panels.append(Panel(tag=x.get("tag") or f"W{i + 1}", width_mm=int(x["width_mm"]),
                                   height_mm=int(x["height_mm"]), quantity=int(x.get("quantity") or 1),
                                   floor_level=x.get("floor_level"), notes=x.get("notes"),
-                                  needs_review=bool(x.get("needs_review"))))
+                                  needs_review=bool(x.get("needs_review")), shutters=_shutters(x)))
         changed = True
     if changed:
         _invalidate(p, "wind")

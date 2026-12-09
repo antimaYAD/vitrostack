@@ -5,6 +5,8 @@ import csv
 import io
 import re
 
+MM_PER_FT = 304.8
+
 HEADER_SYNONYMS = {
     # glass_spec first so "glass type" is not captured by window_tag's "type".
     "glass_spec": ["glass", "glass spec", "glass type", "specification", "spec"],
@@ -31,6 +33,8 @@ def _map_headers(headers: list[str]) -> dict[int, tuple[str, str]]:
         unit = ""
         if re.search(r"\(\s*m\s*\)|\bin m\b|\bmetres?\b|\bmeters?\b", str(h).lower()):
             unit = "m"
+        elif re.search(r"\bft\b|\bfeet\b|\bfoot\b", n):
+            unit = "ft"
         elif "cm" in n.split():
             unit = "cm"
         elif re.search(r"\binch|\bin\b|\"", str(h).lower()):
@@ -63,13 +67,15 @@ def _to_mm(value, unit: str) -> tuple[int | None, bool]:
     v = float(m.group(1))
     if "mm" in s:
         unit = "mm"
+    elif "ft" in s or "'" in s:
+        unit = "ft"
     elif "cm" in s:
         unit = "cm"
     elif s.endswith("m") or unit == "m":
         unit = "m"
     elif "\"" in s or "in" in s:
         unit = "in"
-    factor = {"m": 1000, "cm": 10, "in": 25.4}.get(unit, 1)
+    factor = {"m": 1000, "cm": 10, "in": 25.4, "ft": MM_PER_FT}.get(unit, 1)
     if not unit or unit == "mm":
         # Infer: tiny numbers are metres.
         if v < 10:
@@ -85,15 +91,41 @@ def _split_size(value) -> tuple[str | None, str | None]:
     return None, None
 
 
+def _blank(v) -> bool:
+    return v is None or str(v).strip() == ""
+
+
+def add_area(rec: dict) -> dict:
+    """Width/height in ft, area of one window in sq ft, and area of work (area x nos)."""
+    w, h, n = rec.get("width_mm"), rec.get("height_mm"), rec.get("quantity") or 0
+    if w and h:
+        area = (w / MM_PER_FT) * (h / MM_PER_FT)
+        rec.update(width_ft=round(w / MM_PER_FT, 2), height_ft=round(h / MM_PER_FT, 2),
+                   area_sqft=round(area, 2), area_of_work_sqft=round(area * n, 2))
+    else:
+        rec.update(width_ft=None, height_ft=None, area_sqft=None, area_of_work_sqft=None)
+    return rec
+
+
 def parse_rows(headers: list[str], rows: list[list]) -> dict:
     mapping = _map_headers(headers)
     fields = {f for f, _ in mapping.values()}
+    # An unlabelled first column holding text (SW1, W2...) is the window tag.
+    if "window_tag" not in fields and 0 not in mapping and headers and _blank(headers[0]):
+        firsts = [r[0] for r in rows if r and not _blank(r[0])]
+        if firsts and not all(re.fullmatch(r"[\d.,\s]+", str(v)) for v in firsts):
+            mapping[0] = ("window_tag", "")
+            fields.add("window_tag")
     if not ({"width_mm", "height_mm"} <= fields or "size" in fields):
         raise ValueError("Could not find width/height (or size) columns in the schedule header: "
                          + ", ".join(map(str, headers)))
     out = []
     for r_i, row in enumerate(rows):
         if not any(str(c).strip() for c in row if c is not None):
+            continue
+        # Skip totals / note rows: no tag, width or height (e.g. a grand total under "Area of work").
+        if all(_blank(row[i] if i < len(row) else None) for i, (f, _) in mapping.items()
+               if f in ("window_tag", "width_mm", "height_mm", "size")):
             continue
         rec: dict = {"window_tag": None, "width_mm": None, "height_mm": None, "quantity": 1,
                      "floor_level": None, "glazing_notes": None, "glass_spec": None,
@@ -129,9 +161,10 @@ def parse_rows(headers: list[str], rows: list[list]) -> dict:
         if rec["width_mm"] is None or rec["height_mm"] is None:
             rec["needs_review"] = True
         rec["window_tag"] = rec["window_tag"] or f"W{r_i + 1}"
-        out.append(rec)
+        out.append(add_area(rec))
     return {"rows": out, "columns_detected": {headers[i]: f for i, (f, _) in mapping.items()},
-            "needs_review_count": sum(1 for r in out if r["needs_review"])}
+            "needs_review_count": sum(1 for r in out if r["needs_review"]),
+            "total_area_of_work_sqft": round(sum(r["area_of_work_sqft"] or 0 for r in out), 2)}
 
 
 def parse_file(filename: str, content: bytes) -> dict:

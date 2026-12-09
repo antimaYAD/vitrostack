@@ -63,6 +63,7 @@ export interface Panel {
   floor_level?: string | null;
   notes?: string | null;
   needs_review?: boolean;
+  shutters?: 2 | 3 | 4 | null;
 }
 
 export interface PlateCheck {

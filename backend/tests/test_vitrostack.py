@@ -447,3 +447,96 @@ def test_demo_accounts_are_restored_at_startup():
         with client(email, pw) as c:
             me = c.get("/api/v1/auth/me").json()["user"]
             assert me["email"] == email and not me["must_change_password"]
+
+
+# ---------------------------------------------------------------- public landing page
+
+def _lead_form(**over):
+    data = {"full_name": "Asha Rao", "company": "Rao Architects", "role": "architect", "phone": "9876543210",
+            "city": "Mumbai", "notes": "Tower B"}
+    data.update(over)
+    return data
+
+
+def test_quick_spec_matches_engine():
+    with TestClient(app) as c:
+        r = c.post("/api/v1/public/quick-spec", json={"city": "mumbai", "floor": 30, "width_mm": 1500, "height_mm": 2400, "zone": "corner"})
+        assert r.status_code == 200, r.text
+        d = r.json()
+        assert d["height_m"] == 99.0
+        assert d["design_pressure_kpa"] == wind.design_pressure("Mumbai", 99.0, 3, "corner")["design_pressure_kpa"]
+        assert d["min_safe_toughened"]["glass_spec"] == "10mm_toughened" and d["compliant"]
+        assert c.post("/api/v1/public/quick-spec", json={"city": "Atlantis", "floor": 3, "width_mm": 1000, "height_mm": 1000}).status_code == 422
+        assert c.post("/api/v1/public/quick-spec", json={"city": "Pune", "floor": 3, "width_mm": 50, "height_mm": 1000}).status_code == 422
+
+
+def test_public_lead_with_schedule_creates_draft_project():
+    csv = b"Window Tag,Width,Height,Qty\nW1,1500,2400,4\nW2,1200,1800,2\n"
+    with TestClient(app) as c:
+        r = c.post("/api/v1/public/leads", headers={"x-forwarded-for": "10.0.0.1"},
+                   data=_lead_form(spec_height_m="39.6", spec_zone="corner", spec_glass="10mm_toughened"),
+                   files=[("files", ("schedule.csv", csv, "text/csv"))])
+        assert r.status_code == 201, r.text
+        body = r.json()
+        assert body["reference"].startswith("TNF-") and body["project_draft"] is True
+
+    with client() as c:
+        leads = c.get("/api/v1/leads").json()
+        lead = next(x for x in leads if x["reference"] == body["reference"])
+        assert lead["phone"] == "+919876543210" and lead["files"][0]["rows"] == 2
+        p = c.get(f"/api/v1/projects/{lead['project_id']}").json()
+        assert p["building_height_m"] == 39.6 and p["zone"] == "corner" and len(p["panels"]) == 2
+        r = c.patch(f"/api/v1/leads/{lead['id']}", json={"status": "contacted"})
+        assert r.status_code == 200 and r.json()["status"] == "contacted"
+
+
+def test_public_lead_validation_honeypot_and_auth():
+    with TestClient(app) as c:
+        h = {"x-forwarded-for": "10.0.0.2"}
+        r = c.post("/api/v1/public/leads", headers=h, data=_lead_form(phone="12345", role="ceo"))
+        assert r.status_code == 422 and set(r.json()["detail"]["fields"]) == {"phone", "role"}
+        r = c.post("/api/v1/public/leads", headers=h, data=_lead_form(), files=[("files", ("x.docx", b"x", "application/octet-stream"))])
+        assert r.status_code == 422
+        r = c.post("/api/v1/public/leads", headers=h, data=_lead_form(website="http://spam"))
+        assert r.status_code == 201
+        assert c.get("/api/v1/leads").status_code == 401  # staff list needs sign-in
+    with client() as c:
+        assert all(x["company"] != "Rao Architects" or x["notes"] == "Tower B" for x in c.get("/api/v1/leads").json())
+        refs = [x["reference"] for x in c.get("/api/v1/leads").json()]
+        assert r.json()["reference"] not in refs  # honeypot submission was not stored
+
+
+def test_public_lead_rate_limited():
+    with TestClient(app) as c:
+        h = {"x-forwarded-for": "10.0.0.3"}
+        codes = [c.post("/api/v1/public/leads", headers=h, data=_lead_form()).status_code for _ in range(6)]
+        assert codes[:5] == [201] * 5 and codes[5] == 429
+
+
+def test_schedule_mm_to_ft_area_of_work():
+    from app.engines import schedule_parser
+    csv_text = ("Wing A,,,,\n,Width (mm,Height(mm,Nos,Area of work\n"
+                "SW1,2350,1900,60,\nV,600,1000,90,\n,,,,12402.85\n")
+    r = schedule_parser.parse_file("wing.csv", csv_text.encode())
+    assert [x["window_tag"] for x in r["rows"]] == ["SW1", "V"]  # unlabelled tag column kept, total row skipped
+    sw1 = r["rows"][0]
+    assert (sw1["width_ft"], sw1["height_ft"], sw1["area_sqft"]) == (7.71, 6.23, 48.06)
+    assert sw1["area_of_work_sqft"] == 2883.65
+    assert r["total_area_of_work_sqft"] == round(2883.65 + 581.25, 2)
+    ft = schedule_parser.parse_file("ft.csv", b"Tag,Width (ft),Height (ft),Qty\nA,10,5,1\n")["rows"][0]
+    assert (ft["width_mm"], ft["height_mm"]) == (3048, 1524)
+
+
+def test_sliding_design_2_3_4_shutters():
+    from app.engines import sliding
+    d2 = sliding.design_window(2350, 1900, 2, "10mm_toughened", 1.5, quantity=60)
+    assert d2["shutters"] == 2 and d2["tracks"] == 2
+    assert d2["shutter_width_mm"] == round((2350 - 50 + 30) / 2) and d2["glass_pieces"] == 120
+    d3 = sliding.design_window(3000, 1300, 3, "10mm_toughened", 1.5)
+    assert d3["tracks"] == 3 and d3["shutter_width_mm"] == round((3000 - 50 + 60) / 3)
+    d4 = sliding.design_window(3000, 1300, 4, "10mm_toughened", 1.5)
+    assert d4["tracks"] == 2 and [s["track"] for s in d4["items"]] == [0, 1, 1, 0]
+    assert d4["shutter_width_mm"] == round((3000 - 50 + 60) / 4)  # centre meeting stile has no overlap
+    assert sliding.design_window(2350, 1900, None, "10mm_toughened", 1.5)["shutters"] == 2  # suggested
+    assert sliding.suggest_shutters(3000) == 3 and sliding.suggest_shutters(4500) == 4
+    assert sliding.design_window(600, 1000, 4, "10mm_toughened", 1.5)["warnings"]

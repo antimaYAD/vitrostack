@@ -99,6 +99,7 @@ class Panel(Base):
     floor_level: Mapped[str | None] = mapped_column(String(40), nullable=True)
     notes: Mapped[str | None] = mapped_column(String(200), nullable=True)
     needs_review: Mapped[bool] = mapped_column(Boolean, default=False)
+    shutters: Mapped[int | None] = mapped_column(Integer, nullable=True)  # sliding design: 2, 3 or 4
     project: Mapped[Project] = relationship(back_populates="panels")
 
 
@@ -243,6 +244,27 @@ class AuthSession(Base):
     expires_at: Mapped[datetime] = mapped_column(UTCDateTime())
     user_agent: Mapped[str | None] = mapped_column(String(300), nullable=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=now)
+
+
+class Lead(Base):
+    """A request for quote from the public landing page (no account needed)."""
+    __tablename__ = "leads"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    reference: Mapped[str] = mapped_column(String(24), unique=True, index=True)
+    organization_id: Mapped[str] = mapped_column(String(64), index=True, default=DEFAULT_ORG)
+    full_name: Mapped[str] = mapped_column(String(120))
+    company: Mapped[str] = mapped_column(String(160))
+    role: Mapped[str] = mapped_column(String(20))  # architect | builder | contractor | buyer
+    phone: Mapped[str] = mapped_column(String(20))
+    city: Mapped[str] = mapped_column(String(100))
+    notes: Mapped[str] = mapped_column(Text, default="")
+    source: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    spec: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # values carried over from the quick specifier
+    files: Mapped[list | None] = mapped_column(JSON, nullable=True)  # [{file_id, filename, size, rows, needs_review, error}]
+    project_id: Mapped[str | None] = mapped_column(String(32), nullable=True)  # draft project made from the schedule
+    status: Mapped[str] = mapped_column(String(20), default="new")  # new | contacted | quoted | won | lost
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=now, onupdate=now)
 
 
 def _migrate():

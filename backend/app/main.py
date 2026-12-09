@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -46,7 +47,10 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="VitroStack API", version="1.0.0", lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+# Extra origins (comma-separated), e.g. the Technova landing page's domain when it is hosted separately.
+_EXTRA_ORIGINS = [o.strip().rstrip("/") for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()]
+app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173",
+                                                  "http://localhost:5174", "http://127.0.0.1:5174", *_EXTRA_ORIGINS],
                    allow_methods=["*"], allow_headers=["*"], allow_credentials=True)
 
 
